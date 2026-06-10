@@ -29,7 +29,7 @@ health:
   port: 8081
 
 # In-memory broker: publishes and consumes stay inside the process. No
-# Kafka/Sarama connection is attempted. Messages are at-most-once on crash,
+# Kafka/franz-go connection is attempted. Messages are at-most-once on crash,
 # which is fine for single-node evaluation and local development.
 kafka:
   backend: memory

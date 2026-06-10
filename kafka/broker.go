@@ -7,7 +7,7 @@ import (
 
 // Broker is the pluggable messaging abstraction arcade services use to publish
 // and consume. Two implementations ship in this package:
-//   - saramaBroker: real Kafka via IBM Sarama, for horizontally scaled deployments.
+//   - franzBroker: real Kafka via twmb/franz-go, for horizontally scaled deployments.
 //   - memoryBroker: in-process channels, for single-binary standalone mode.
 //
 // Services only depend on this interface (and Producer/ConsumerGroup on top of
@@ -66,7 +66,7 @@ type Subscription interface {
 }
 
 // Claim represents a single assignment of one or more partitions to this
-// subscriber. Lifetime is bounded by rebalances (Sarama) or shutdown (memory).
+// subscriber. Lifetime is bounded by rebalances (franz) or shutdown (memory).
 type Claim interface {
 	// Messages yields messages from the claim. Closed when the claim ends.
 	Messages() <-chan *Message
@@ -75,16 +75,17 @@ type Claim interface {
 	// Handlers should watch it to terminate their inner drain loop promptly.
 	Context() context.Context
 
-	// MarkMessage records the message as processed at-least-once. In Sarama
-	// this enqueues an offset commit (the actual commit is batched by the
-	// library). In the memory broker this is a no-op — standalone mode is
-	// at-most-once on crash, which is acceptable given it's a single binary.
+	// MarkMessage records the message as processed at-least-once. In the
+	// franz backend this advances the partition's commit watermark (the
+	// actual commit is batched on a ticker and flushed on revoke/shutdown).
+	// In the memory broker this is a no-op — standalone mode is at-most-once
+	// on crash, which is acceptable given it's a single binary.
 	MarkMessage(msg *Message)
 }
 
 // Message is the broker-neutral shape services consume. Mirrors the fields of
-// sarama.ConsumerMessage that arcade actually reads, without leaking the
-// Sarama type into service code.
+// the underlying client's consumer record that arcade actually reads, without
+// leaking the client type into service code.
 type Message struct {
 	Topic     string
 	Key       []byte
@@ -96,7 +97,7 @@ type Message struct {
 }
 
 // MessageHandler is the service-level callback signature. It takes a neutral
-// Message so services no longer depend on Sarama types.
+// Message so services no longer depend on the Kafka client's types.
 type MessageHandler func(ctx context.Context, msg *Message) error
 
 // KeyValue is a single entry in a batch publish.

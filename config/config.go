@@ -155,11 +155,13 @@ type API struct {
 	Port int    `mapstructure:"port"`
 }
 
-// Kafka configures the message broker. Backend picks between a real Sarama
+// Kafka configures the message broker. Backend picks between a real franz-go
 // client (production, multi-node) and an in-process memory broker (single-
-// binary standalone mode). Brokers is required only when Backend=sarama.
+// binary standalone mode). Brokers is required for the real-Kafka backend. The
+// legacy value "sarama" is accepted as an alias for "franz" so existing config
+// keeps working after the franz-go migration.
 type Kafka struct {
-	Backend       string   `mapstructure:"backend"` // "sarama" (default) or "memory"
+	Backend       string   `mapstructure:"backend"` // "franz"/"sarama" (default) or "memory"
 	Brokers       []string `mapstructure:"brokers"`
 	ConsumerGroup string   `mapstructure:"consumer_group"`
 	MaxRetries    int      `mapstructure:"max_retries"`
@@ -174,9 +176,9 @@ type Kafka struct {
 	MinPartitions int `mapstructure:"min_partitions"`
 	// SendTimeoutMs bounds how long the in-process memory broker waits for a
 	// slot in a full mailbox before returning ErrBrokerBackpressure to the
-	// producer. Only consulted by the memory backend; sarama has its own
-	// producer-side timeouts. Default 2000ms — long enough to absorb brief
-	// flush gaps, short enough that HTTP handlers don't hang.
+	// producer. Only consulted by the memory backend; the franz-go backend has
+	// its own producer-side timeouts. Default 2000ms — long enough to absorb
+	// brief flush gaps, short enough that HTTP handlers don't hang.
 	SendTimeoutMs int `mapstructure:"send_timeout_ms"`
 }
 
@@ -694,7 +696,7 @@ func setDefaults() {
 	viper.SetDefault("log_level", "info")
 	viper.SetDefault("api.host", "0.0.0.0")
 	viper.SetDefault("api.port", 8080)
-	viper.SetDefault("kafka.backend", "sarama")
+	viper.SetDefault("kafka.backend", "franz")
 	viper.SetDefault("kafka.brokers", []string{"localhost:9092"})
 	viper.SetDefault("kafka.consumer_group", "arcade")
 	viper.SetDefault("kafka.max_retries", 5)
@@ -830,14 +832,14 @@ func setDefaults() {
 
 func validate(cfg *Config) error {
 	switch cfg.Kafka.Backend {
-	case "", "sarama":
+	case "", "franz", "sarama":
 		if len(cfg.Kafka.Brokers) == 0 {
-			return fmt.Errorf("kafka.brokers is required when kafka.backend=sarama")
+			return fmt.Errorf("kafka.brokers is required when kafka.backend=%s", cfg.Kafka.Backend)
 		}
 	case "memory":
 		// no external config required
 	default:
-		return fmt.Errorf("unknown kafka.backend %q (expected sarama or memory)", cfg.Kafka.Backend)
+		return fmt.Errorf("unknown kafka.backend %q (expected franz, sarama or memory)", cfg.Kafka.Backend)
 	}
 	switch cfg.Store.Backend {
 	case "", "aerospike":

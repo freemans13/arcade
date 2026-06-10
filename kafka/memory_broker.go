@@ -9,7 +9,7 @@ import (
 )
 
 // memoryBroker is an in-process Broker. It's the standalone-mode counterpart
-// to saramaBroker — zero external dependencies, same interface.
+// to franzBroker — zero external dependencies, same interface.
 //
 // Semantics:
 //   - Each (groupID, topic) has a buffered channel. Publishing to a topic fans
