@@ -209,6 +209,12 @@ const commitInterval = time.Second
 // flush may do store writes; logged if exceeded so a wedged handler is visible.
 const claimDrainTimeout = 30 * time.Second
 
+// fetchMaxWait bounds how long PollFetches blocks when every owned partition is
+// idle or paused. Kept short so a partition paused for back-pressure is retried
+// promptly once its handler drains; partitions with data return immediately and
+// are unaffected.
+const fetchMaxWait = 250 * time.Millisecond
+
 type topicPartition struct {
 	topic     string
 	partition int32
@@ -250,6 +256,10 @@ func (s *franzSubscription) Consume(ctx context.Context, handler func(Claim) err
 		kgo.SessionTimeout(30*time.Second),
 		kgo.HeartbeatInterval(3*time.Second),
 		kgo.RebalanceTimeout(60*time.Second),
+		// Bounds how long PollFetches blocks when all owned partitions are idle
+		// or paused. Kept short so a partition paused for back-pressure (see
+		// deliver/drainPending) is retried promptly once its handler catches up.
+		kgo.FetchMaxWait(fetchMaxWait),
 		kgo.OnPartitionsRevoked(s.onRevoked),
 		kgo.OnPartitionsLost(s.onLost),
 	)
@@ -280,6 +290,11 @@ func (s *franzSubscription) Consume(ctx context.Context, handler func(Claim) err
 	}
 
 	for {
+		// Flush any records that previously overflowed a partition's buffer and
+		// resume partitions whose backlog has drained, BEFORE polling — so a
+		// recovered partition starts fetching again this iteration.
+		s.drainPending(cl)
+
 		fetches := cl.PollFetches(ctx)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			// Graceful shutdown: matches the old Sarama ctx-cancel /
@@ -307,15 +322,7 @@ func (s *franzSubscription) Consume(ctx context.Context, handler func(Claim) err
 
 		fetches.EachPartition(func(ftp kgo.FetchTopicPartition) {
 			claim := s.claimFor(ftp.Topic, ftp.Partition)
-			for _, r := range ftp.Records {
-				select {
-				case claim.out <- toMessage(r):
-				case <-claim.ctx.Done():
-					return // claim revoked mid-push; remaining records replay on the new owner
-				case <-ctx.Done():
-					return
-				}
-			}
+			s.deliver(cl, claim, ftp.Records)
 		})
 
 		// Let franz process any pending rebalance now that this batch is
@@ -354,6 +361,82 @@ func (s *franzSubscription) claimFor(topic string, partition int32) *franzClaim 
 	return c
 }
 
+// deliver pushes a partition's fetched records into its claim channel WITHOUT
+// blocking the poll goroutine. If the channel fills (a slow handler), the
+// remaining records are stashed in claim.pending and the partition is paused so
+// it stops fetching — this is what stops one slow partition from
+// head-of-line-blocking delivery to sibling partitions on the same pod. Sarama
+// gave each partition an independent pump goroutine; we get the same
+// independence here via franz per-partition flow control, without spawning a
+// goroutine per partition for the feed.
+//
+// Only ever called on the poll goroutine, so claim.pending / claim.paused need
+// no locking (the handler goroutine never touches them).
+func (s *franzSubscription) deliver(cl *kgo.Client, claim *franzClaim, recs []*kgo.Record) {
+	for i, r := range recs {
+		select {
+		case claim.out <- toMessage(r):
+		default:
+			// Channel full: stash the rest (in order) and pause the partition.
+			for _, rr := range recs[i:] {
+				claim.pending = append(claim.pending, toMessage(rr))
+			}
+			s.pausePartition(cl, claim)
+			return
+		}
+	}
+}
+
+// drainPending re-attempts delivery of records stashed by deliver and resumes
+// any partition whose backlog has fully drained. Runs at the top of every poll
+// iteration, on the poll goroutine.
+func (s *franzSubscription) drainPending(cl *kgo.Client) {
+	s.mu.Lock()
+	claims := make([]*franzClaim, 0, len(s.claims))
+	for _, c := range s.claims {
+		if len(c.pending) > 0 {
+			claims = append(claims, c)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, claim := range claims {
+		delivered := 0
+		full := false
+		for delivered < len(claim.pending) && !full {
+			select {
+			case claim.out <- claim.pending[delivered]:
+				delivered++
+			default:
+				full = true
+			}
+		}
+		switch {
+		case delivered == len(claim.pending):
+			claim.pending = nil
+			s.resumePartition(cl, claim) // backlog cleared — start fetching again
+		case delivered > 0:
+			claim.pending = claim.pending[delivered:]
+		}
+	}
+}
+
+func (s *franzSubscription) pausePartition(cl *kgo.Client, c *franzClaim) {
+	if c.paused {
+		return
+	}
+	cl.PauseFetchPartitions(map[string][]int32{c.topic: {c.partition}})
+	c.paused = true
+}
+
+func (s *franzSubscription) resumePartition(cl *kgo.Client, c *franzClaim) {
+	if !c.paused {
+		return
+	}
+	cl.ResumeFetchPartitions(map[string][]int32{c.topic: {c.partition}})
+	c.paused = false
+}
+
 // onRevoked runs (under BlockRebalanceOnPoll) on the poll goroutine. It commits
 // each revoked partition's marked offset BEFORE releasing the claim, so the
 // next owner resumes exactly where unfinished work begins — the at-least-once
@@ -362,13 +445,13 @@ func (s *franzSubscription) claimFor(topic string, partition int32) *franzClaim 
 func (s *franzSubscription) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
 	claims := s.takeClaims(revoked)
 	s.commitClaims(ctx, cl, claims, true)
-	s.releaseClaims(claims)
+	s.releaseClaims(cl, claims)
 }
 
 // onLost handles partitions lost (e.g. session timeout): the broker has already
 // reassigned them, so committing would fail — just release.
-func (s *franzSubscription) onLost(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
-	s.releaseClaims(s.takeClaims(lost))
+func (s *franzSubscription) onLost(_ context.Context, cl *kgo.Client, lost map[string][]int32) {
+	s.releaseClaims(cl, s.takeClaims(lost))
 }
 
 // shutdown commits and releases every remaining claim on Consume exit.
@@ -381,7 +464,7 @@ func (s *franzSubscription) shutdown(cl *kgo.Client) {
 	}
 	s.mu.Unlock()
 	s.commitClaims(context.Background(), cl, claims, true /* syncCommit */)
-	s.releaseClaims(claims)
+	s.releaseClaims(cl, claims)
 }
 
 // takeClaims removes and returns the claims for the given topic→partitions.
@@ -439,8 +522,12 @@ func (s *franzSubscription) commitClaims(ctx context.Context, cl *kgo.Client, cl
 	}
 }
 
-func (s *franzSubscription) releaseClaims(claims []*franzClaim) {
+func (s *franzSubscription) releaseClaims(cl *kgo.Client, claims []*franzClaim) {
 	for _, c := range claims {
+		// Resume before releasing so we never leave a partition paused on the
+		// client after dropping its claim — if it's later reassigned to this
+		// same client it must fetch again. (No-op if it wasn't paused.)
+		s.resumePartition(cl, c)
 		c.cancel()    // signal handler via Context()
 		close(c.out)  // signal handler via Messages() channel close
 		select {
@@ -513,6 +600,13 @@ type franzClaim struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
+
+	// pending holds records that overflowed `out` (handler slower than arrival);
+	// paused records whether this partition's fetching is currently paused for
+	// back-pressure. Both are touched ONLY by the poll goroutine (deliver /
+	// drainPending / releaseClaims), so they need no locking.
+	pending []*Message
+	paused  bool
 
 	mu            sync.Mutex
 	marked        int64 // highest next-offset-to-commit marked (msg.Offset+1)

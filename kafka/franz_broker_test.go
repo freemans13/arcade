@@ -1,10 +1,12 @@
 package kafka
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.uber.org/zap"
 
 	"github.com/bsv-blockchain/arcade/config"
 )
@@ -162,6 +164,87 @@ func TestNewFranzBrokerConstructAndClose(t *testing.T) {
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestFranzDeliverPausesInsteadOfBlocking is the regression guard for the
+// per-partition independence property: a partition whose claim channel is full
+// must NOT block the poll goroutine (which would head-of-line-block delivery to
+// sibling partitions, the way the naive franz port did). deliver must return
+// promptly, stash the overflow in order, and pause the partition; drainPending
+// must then re-deliver in order and resume once the backlog clears.
+func TestFranzDeliverPausesInsteadOfBlocking(t *testing.T) {
+	// A consumer client is needed for Pause/ResumeFetchPartitions (a local,
+	// no-network operation). It never polls, so no broker is required.
+	cl, err := kgo.NewClient(
+		kgo.SeedBrokers("localhost:9092"),
+		kgo.ConsumerGroup("test-group"),
+		kgo.ConsumeTopics("t"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cl.Close()
+
+	claim := &franzClaim{
+		topic:     "t",
+		partition: 0,
+		out:       make(chan *Message, 2), // tiny buffer to force overflow
+		ctx:       context.Background(),
+		done:      make(chan struct{}),
+	}
+	s := &franzSubscription{
+		logger: zap.NewNop(),
+		claims: map[topicPartition]*franzClaim{{topic: "t", partition: 0}: claim},
+	}
+
+	recs := []*kgo.Record{
+		{Topic: "t", Partition: 0, Offset: 0, Value: []byte("0")},
+		{Topic: "t", Partition: 0, Offset: 1, Value: []byte("1")},
+		{Topic: "t", Partition: 0, Offset: 2, Value: []byte("2")},
+		{Topic: "t", Partition: 0, Offset: 3, Value: []byte("3")},
+	}
+
+	// deliver must not block even though only 2 of 4 records fit.
+	delivered := make(chan struct{})
+	go func() {
+		s.deliver(cl, claim, recs)
+		close(delivered)
+	}()
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deliver blocked on a full partition channel — head-of-line blocking is NOT fixed")
+	}
+
+	if !claim.paused {
+		t.Fatal("partition should be paused when its buffer fills")
+	}
+	if len(claim.pending) != 2 {
+		t.Fatalf("pending = %d, want 2 (the overflow)", len(claim.pending))
+	}
+
+	// First two records are buffered, in order.
+	if v := string((<-claim.out).Value); v != "0" {
+		t.Fatalf("first buffered record = %q, want 0", v)
+	}
+	if v := string((<-claim.out).Value); v != "1" {
+		t.Fatalf("second buffered record = %q, want 1", v)
+	}
+
+	// With the channel drained, drainPending delivers the stash and resumes.
+	s.drainPending(cl)
+	if claim.paused {
+		t.Fatal("partition should resume once its backlog drains")
+	}
+	if len(claim.pending) != 0 {
+		t.Fatalf("pending should be empty after drain, got %d", len(claim.pending))
+	}
+	if v := string((<-claim.out).Value); v != "2" {
+		t.Fatalf("third record = %q, want 2 (order preserved across pause)", v)
+	}
+	if v := string((<-claim.out).Value); v != "3" {
+		t.Fatalf("fourth record = %q, want 3 (order preserved across pause)", v)
 	}
 }
 
